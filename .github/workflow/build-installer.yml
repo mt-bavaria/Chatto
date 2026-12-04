@@ -1,0 +1,56 @@
+```yaml
+name: Build Chatto Installer
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Compile Installer
+        shell: powershell
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe"
+
+          if (!(Test-Path $compiler)) {
+            $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+
+          if (!(Test-Path $compiler)) {
+            throw "Inno Setup Compiler nicht gefunden!"
+          }
+
+          & $compiler "Chatto-Setup.iss"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Kompilierung fehlgeschlagen!"
+          }
+
+      - name: Upload Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chatto-Setup
+          path: Chatto-Setup.exe
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Chatto Latest
+          files: Chatto-Setup.exe
+          make_latest: true
+```
