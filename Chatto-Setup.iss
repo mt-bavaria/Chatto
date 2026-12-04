@@ -1,8 +1,10 @@
-
+```iss
 #define ProjectDir SourcePath
 #define MyAppName "Chatto"
 #define MyAppVersion "1.0.0"
 #define MyAppPublisher "Chatto"
+
+#define LogoPath ProjectDir + "\developer\launcher\Chatto-Logo mit Sprachblasen.ico"
 
 [Setup]
 AppId={{A3D27B9C-8F41-4B5E-A625-1D9C73E4B210}
@@ -25,17 +27,14 @@ PrivilegesRequired=lowest
 UninstallDisplayIcon={app}\developer\launcher\Chatto-Logo mit Sprachblasen.ico
 
 [Tasks]
-Name: "desktopicon"; Description: "Desktop-Verknüpfung erstellen"; Flags: unchecked
+Name: "desktopicon"; Description: "Desktop-VerknÃ¼pfung erstellen"; Flags: unchecked
 
 [Files]
-; Chatto-Dateien installieren
+; Gesamten Developer-Ordner Ã¼bernehmen
 Source: "{#ProjectDir}\developer\*"; DestDir: "{app}\developer"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-; Chatto-Logo aus dem Launcher-Ordner installieren
-Source: "{#ProjectDir}\developer\launcher\Chatto-Logo mit Sprachblasen.ico"; DestDir: "{app}\developer\launcher"; Flags: ignoreversion
-
 [Icons]
-; Startmenü
+; StartmenÃ¼
 Name: "{autoprograms}\Chatto"; Filename: "{app}\developer\launcher\start_chatto.bat"; WorkingDir: "{app}\developer"; IconFilename: "{app}\developer\launcher\Chatto-Logo mit Sprachblasen.ico"
 
 ; Desktop
@@ -43,3 +42,4 @@ Name: "{autodesktop}\Chatto"; Filename: "{app}\developer\launcher\start_chatto.b
 
 [Run]
 Filename: "{app}\developer\launcher\start_chatto.bat"; Description: "Chatto starten"; Flags: postinstall nowait skipifsilent
+```
