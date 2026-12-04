@@ -61,7 +61,13 @@ Chatto wird kontinuierlich erweitert.
 - Kommunikation zwischen mehreren Clients.
 - Zentrale Verwaltung der Serververbindungen.
 
-### 🛡️ Administration & Moderation
+### 🎨 Benutzeroberfläche
+- Eigenständiges Chatto-Design.
+- Eigener Chatto-Launcher.
+- Eigenes App-Logo.
+- Einfache Bedienung.
+
+### 🛡️ Administration & Moderation (Noch in Bearbeitung)
 
 Ein wichtiger Bestandteil der Weiterentwicklung ist ein eigenes Administrator- und Moderationssystem.
 
@@ -73,12 +79,6 @@ Geplante Funktionen:
 - Nachrichten moderieren und löschen.
 - Zeitlich begrenzte Nutzersperren.
 - Geschützte Administratorfunktionen.
-
-### 🎨 Benutzeroberfläche
-- Eigenständiges Chatto-Design.
-- Eigener Chatto-Launcher.
-- Eigenes App-Logo.
-- Einfache Bedienung.
 
 ---
 
