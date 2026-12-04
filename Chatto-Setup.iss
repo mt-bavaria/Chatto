@@ -1,4 +1,4 @@
-```iss
+
 #define ProjectDir SourcePath
 #define MyAppName "Chatto"
 #define MyAppVersion "1.0.0"
@@ -16,7 +16,7 @@ DefaultDirName={localappdata}\Programs\Chatto
 DefaultGroupName=Chatto
 DisableProgramGroupPage=yes
 
-OutputDir=installer_output
+OutputDir=.
 OutputBaseFilename=Chatto-Setup
 
 Compression=lzma
@@ -42,4 +42,3 @@ Name: "{autodesktop}\Chatto"; Filename: "{app}\developer\launcher\start_chatto.b
 
 [Run]
 Filename: "{app}\developer\launcher\start_chatto.bat"; Description: "Chatto starten"; Flags: postinstall nowait skipifsilent
-```
