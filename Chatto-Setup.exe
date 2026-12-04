@@ -13,7 +13,7 @@ DefaultDirName={localappdata}\Programs\Chatto
 DefaultGroupName=Chatto
 DisableProgramGroupPage=yes
 
-OutputDir=installer_output
+OutputDir=.
 OutputBaseFilename=Chatto-Setup
 
 Compression=lzma
