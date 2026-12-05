@@ -10,7 +10,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 
-DefaultDirName={localappdata}\Programs\Chatto
+DefaultDirName={src}
 DefaultGroupName=Chatto
 DisableProgramGroupPage=yes
 
@@ -22,7 +22,7 @@ SetupIconFile={#ProjectDir}\developer\launcher\Chatto-Logo mit Sprachblasen.ico
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
-PrivilegesRequired=admin
+PrivilegesRequired=lowest
 
 UninstallDisplayIcon={app}\developer\launcher\Chatto-Logo mit Sprachblasen.ico
 
