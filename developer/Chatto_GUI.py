@@ -3,6 +3,12 @@ import socket
 import threading
 import tkinter as tk
 from tkinter import messagebox
+
+try:
+    from winotify import Notification
+except ImportError:
+    Notification = None
+
 import auth
 
 SERVER_HOST = auth.SERVER_HOST
@@ -163,7 +169,9 @@ class ChattoApp:
             for line in file:
                 packet = json.loads(line.decode("utf-8"))
                 if packet.get("type") == "chat":
-                    self.root.after(0, self.add_chat_message, packet.get("text", ""))
+                    message = packet.get("text", "")
+                    self.root.after(0, self.add_chat_message, message)
+                    self.root.after(0, self.show_notification, message)
         except (OSError, ValueError, UnicodeDecodeError):
             pass
         finally:
@@ -172,6 +180,27 @@ class ChattoApp:
                 self.root.after(0, self.add_chat_message, "[Chatto] Verbindung zum Server beendet.")
             except tk.TclError:
                 pass
+
+    def show_notification(self, message):
+        """Zeigt eine Windows-Benachrichtigung für eine eingehende Chat-Nachricht."""
+
+        if Notification is None:
+            print("FEHLER: winotify ist nicht installiert!")
+            return
+
+        try:
+            toast = Notification(
+                app_id="Chatto.Application",
+                title="Neue Chatto-Nachricht",
+                msg=message[:250],
+                duration="short"
+            )
+
+            toast.show()
+            print("Chatto-Benachrichtigung wurde ausgelöst.")
+
+        except Exception as error:
+            print(f"BENACHRICHTIGUNGSFEHLER: {error}")
 
     def send_message(self):
         if not self.connected or not self.client:
