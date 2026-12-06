@@ -1,16 +1,34 @@
 import json
+import base64
+import io
 import tkinter.font as tkfont
 import socket
 import threading
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, filedialog
 from datetime import datetime
 import os
+
+# ==============================
+# CHATTO VERSION
+# ==============================
+CHATTO_VERSION = "3.0.2"
 
 try:
     from winotify import Notification
 except ImportError:
     Notification = None
+
+try:
+    from PIL import Image, ImageOps, ImageDraw, ImageTk
+except ImportError:
+    Image = None
+    ImageOps = None
+    ImageDraw = None
+    ImageTk = None
+
+MAX_PROFILE_IMAGE_BYTES = 256 * 1024
+PROFILE_IMAGE_SIZE = 256
 
 import auth
 
@@ -70,7 +88,7 @@ class ChattoApp:
 
         self.root = root
 
-        self.root.title("Chatto")
+        self.root.title(f"Chatto {CHATTO_VERSION}")
 
         # Chatto-Fenstericon aus developer\launcher laden
         icon_path = os.path.join(
@@ -105,6 +123,23 @@ class ChattoApp:
         self.chat_canvas = None
         self.chat_frame = None
         self.canvas_window = None
+        self.message_widgets = {}
+        self.message_data = {}
+        self.reply_to = None
+
+        # Profilbilder werden vom Server geladen und für die Anzeige zwischengespeichert.
+        self.profile_image_data = {}
+        self.avatar_image_cache = {}
+        self.profile_preview_widget = None
+        self.profile_preview_parent = None
+        self.reply_preview_frame = None
+        self.reply_preview_label = None
+
+        # Statusanzeige im Anmeldefenster
+        self.server_status_monitor_id = 0
+        self.server_status_job = None
+        self.server_status_canvas = None
+        self.server_status_dot = None
 
         self.settings = self.load_settings()
 
@@ -189,9 +224,219 @@ class ChattoApp:
 
         return self.theme["bg"]
 
+    # ---------------- PROFILE PICTURES ----------------
+
+    def get_avatar_photo(self, username, size):
+        """Gibt ein rund zugeschnittenes Profilbild zurück oder None."""
+        cache_key = (username, size)
+        if cache_key in self.avatar_image_cache:
+            return self.avatar_image_cache[cache_key]
+
+        image_data = self.profile_image_data.get(username)
+        if not image_data:
+            return None
+
+        try:
+            if Image is not None and ImageTk is not None:
+                source = Image.open(io.BytesIO(image_data))
+                resampling = getattr(Image, "Resampling", Image)
+                source = ImageOps.fit(
+                    source.convert("RGB"),
+                    (size, size),
+                    method=resampling.LANCZOS
+                )
+                mask = Image.new("L", (size, size), 0)
+                ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+                source = source.convert("RGBA")
+                source.putalpha(mask)
+                photo = ImageTk.PhotoImage(source, master=self.root)
+            else:
+                # PNG-Fallback für Umgebungen ohne Pillow.
+                photo = tk.PhotoImage(
+                    data=base64.b64encode(image_data).decode("ascii"),
+                    master=self.root
+                )
+                factor = max(1, round(PROFILE_IMAGE_SIZE / size))
+                photo = photo.subsample(factor, factor)
+
+            self.avatar_image_cache[cache_key] = photo
+            return photo
+        except Exception as error:
+            print(f"Profilbild von {username} konnte nicht geladen werden: {error}")
+            return None
+
+    def create_avatar_widget(self, parent, username, size, background):
+        """Erstellt ein rundes Profilbild oder die graue Standard-Silhouette."""
+        photo = self.get_avatar_photo(username, size)
+        if photo is not None:
+            return tk.Label(
+                parent, image=photo, bg=background, bd=0,
+                highlightthickness=0, width=size, height=size
+            )
+
+        avatar = tk.Canvas(
+            parent, width=size, height=size, bg=background,
+            highlightthickness=0, bd=0
+        )
+        avatar.create_oval(1, 1, size - 1, size - 1, fill="#d5d5d5", outline="#d5d5d5")
+        # Kopf und Schultern der grauen Standard-Person.
+        avatar.create_oval(
+            size * 0.37, size * 0.19, size * 0.63, size * 0.48,
+            fill="#888888", outline="#888888"
+        )
+        avatar.create_oval(
+            size * 0.19, size * 0.53, size * 0.81, size * 1.08,
+            fill="#888888", outline="#888888"
+        )
+        return avatar
+
+    def apply_profile_update(self, username, encoded_image):
+        """Übernimmt ein Profilbild-Update, das der Server verteilt hat."""
+        try:
+            if encoded_image:
+                image_data = base64.b64decode(encoded_image, validate=True)
+                if len(image_data) > MAX_PROFILE_IMAGE_BYTES:
+                    raise ValueError("Profilbild ist zu groß.")
+                if not image_data.startswith(b"\xff\xd8\xff"):
+                    raise ValueError("Ungültiges Profilbildformat.")
+                self.profile_image_data[username] = image_data
+            else:
+                self.profile_image_data.pop(username, None)
+
+            self.avatar_image_cache = {
+                key: value for key, value in self.avatar_image_cache.items()
+                if key[0] != username
+            }
+        except (ValueError, base64.binascii.Error) as error:
+            print(f"Profilbild-Update für {username} ungültig: {error}")
+            return
+
+        if self.online_list_frame and self.online_list_frame.winfo_exists():
+            self.update_online_list(self.online_users)
+        self.refresh_message_avatars()
+        self.update_profile_preview()
+
+    def refresh_message_avatars(self):
+        """Aktualisiert nur die Avatare; Nachrichten und Systemmeldungen bleiben stehen."""
+        for message_id, row in list(self.message_widgets.items()):
+            info = self.message_data.get(message_id)
+            if not info or not row.winfo_exists():
+                continue
+
+            old_avatar = getattr(row, "_chatto_avatar_widget", None)
+            if old_avatar is None or not old_avatar.winfo_exists():
+                continue
+
+            try:
+                pack_options = old_avatar.pack_info()
+                old_avatar.destroy()
+                new_avatar = self.create_avatar_widget(
+                    row,
+                    info.get("username", "Unbekannt"),
+                    34,
+                    self.get_background()
+                )
+                new_avatar.pack(**pack_options)
+                row._chatto_avatar_widget = new_avatar
+            except tk.TclError:
+                continue
+
+    def update_profile_preview(self):
+        if not self.profile_preview_parent:
+            return
+        if self.profile_preview_widget is not None:
+            try:
+                self.profile_preview_widget.destroy()
+            except tk.TclError:
+                pass
+        self.profile_preview_widget = self.create_avatar_widget(
+            self.profile_preview_parent, self.username or "", 72, self.theme["bg"]
+        )
+        self.profile_preview_widget.pack(pady=5)
+
+    def upload_profile_picture(self, parent_window):
+        if not self.connected or not self.username:
+            messagebox.showinfo(
+                "Profilbild", "Bitte melde dich zuerst an, um ein Profilbild hochzuladen.",
+                parent=parent_window
+            )
+            return
+
+        if Image is None:
+            messagebox.showerror(
+                "Pillow fehlt",
+                "Für Profilbilder wird Pillow benötigt. Installiere es mit:\n\npy -m pip install pillow",
+                parent=parent_window
+            )
+            return
+
+        filename = filedialog.askopenfilename(
+            parent=parent_window,
+            title="Profilbild auswählen",
+            filetypes=[
+                ("Bilddateien", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"),
+                ("Alle Dateien", "*.*")
+            ]
+        )
+        if not filename:
+            return
+
+        try:
+            with Image.open(filename) as source:
+                source = ImageOps.exif_transpose(source)
+                if source.width * source.height > 25_000_000:
+                    raise ValueError("Das Bild ist zu groß. Bitte wähle ein kleineres Bild.")
+                resampling = getattr(Image, "Resampling", Image)
+                source = ImageOps.fit(
+                    source.convert("RGB"),
+                    (PROFILE_IMAGE_SIZE, PROFILE_IMAGE_SIZE),
+                    method=resampling.LANCZOS
+                )
+                output = io.BytesIO()
+                source.save(output, format="JPEG", quality=82, optimize=True)
+                image_data = output.getvalue()
+
+            if len(image_data) > MAX_PROFILE_IMAGE_BYTES:
+                raise ValueError("Das Profilbild ist zu groß. Bitte wähle ein anderes Bild.")
+
+            payload = {
+                "type": "profile_upload",
+                "image_data": base64.b64encode(image_data).decode("ascii")
+            }
+            if not self.send_packet(payload):
+                raise OSError("Das Profilbild konnte nicht an den Server gesendet werden.")
+
+            messagebox.showinfo(
+                "Profilbild", "Dein Profilbild wird hochgeladen.", parent=parent_window
+            )
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Profilbild", str(error), parent=parent_window)
+
+    def remove_profile_picture(self, parent_window):
+        if not self.connected:
+            messagebox.showinfo(
+                "Profilbild", "Bitte melde dich zuerst an.", parent=parent_window
+            )
+            return
+
+        if not messagebox.askyesno(
+            "Profilbild entfernen",
+            "Möchtest du dein Profilbild wirklich entfernen?",
+            parent=parent_window
+        ):
+            return
+
+        if not self.send_packet({"type": "profile_remove"}):
+            messagebox.showerror(
+                "Profilbild", "Das Profilbild konnte nicht entfernt werden.",
+                parent=parent_window
+            )
+
     # ---------------- SCREEN ----------------
 
     def clear_screen(self):
+
+        self.stop_server_status_monitor()
 
         for widget in self.root.winfo_children():
             widget.destroy()
@@ -199,6 +444,83 @@ class ChattoApp:
         self.chat_canvas = None
         self.chat_frame = None
         self.canvas_window = None
+        self.message_widgets = {}
+        self.message_data = {}
+        self.reply_preview_frame = None
+        self.reply_preview_label = None
+        self.reply_to = None
+
+    def start_server_status_monitor(self):
+        """Prüft regelmäßig im Hintergrund, ob der Chatto-Server erreichbar ist."""
+        self.server_status_monitor_id += 1
+        monitor_id = self.server_status_monitor_id
+        self.check_server_status(monitor_id)
+
+    def stop_server_status_monitor(self):
+        """Beendet den Statusmonitor, wenn das Anmeldefenster geschlossen wird."""
+        self.server_status_monitor_id += 1
+
+        if self.server_status_job is not None:
+            try:
+                self.root.after_cancel(self.server_status_job)
+            except tk.TclError:
+                pass
+            self.server_status_job = None
+
+        self.server_status_canvas = None
+        self.server_status_dot = None
+
+    def check_server_status(self, monitor_id):
+        if monitor_id != self.server_status_monitor_id:
+            return
+
+        if self.server_status_canvas is None:
+            return
+
+        def probe_server():
+            active = False
+            try:
+                with socket.create_connection(
+                    (SERVER_HOST, SERVER_PORT),
+                    timeout=2
+                ):
+                    active = True
+            except OSError:
+                active = False
+
+            try:
+                self.root.after(
+                    0,
+                    lambda state=active, mid=monitor_id:
+                    self.update_server_status(state, mid)
+                )
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=probe_server, daemon=True).start()
+
+        # Alle 8 Sekunden erneut prüfen, ohne die GUI zu blockieren.
+        self.server_status_job = self.root.after(
+            8000,
+            lambda mid=monitor_id: self.check_server_status(mid)
+        )
+
+    def update_server_status(self, active, monitor_id):
+        if monitor_id != self.server_status_monitor_id:
+            return
+
+        if self.server_status_canvas is None or self.server_status_dot is None:
+            return
+
+        color = "#2ecc71" if active else "#888888"
+        try:
+            self.server_status_canvas.itemconfigure(
+                self.server_status_dot,
+                fill=color,
+                outline=color
+            )
+        except tk.TclError:
+            pass
 
     # ---------------- LOGIN ----------------
 
@@ -293,12 +615,43 @@ class ChattoApp:
             command=self.open_settings
         ).pack(pady=4)
 
-        tk.Label(
+        server_line = tk.Frame(
             box,
+            bg=self.theme["bg"]
+        )
+        server_line.pack(pady=15)
+
+        self.server_status_canvas = tk.Canvas(
+            server_line,
+            width=14,
+            height=14,
+            bg=self.theme["bg"],
+            highlightthickness=0
+        )
+        self.server_status_canvas.pack(side="left", padx=(0, 7))
+        self.server_status_dot = self.server_status_canvas.create_oval(
+            2, 2, 12, 12,
+            fill="#888888",
+            outline="#888888"
+        )
+
+        tk.Label(
+            server_line,
             text=f"Chatto Online – {SERVER_HOST}",
             fg="gray",
             bg=self.theme["bg"]
-        ).pack(pady=15)
+        ).pack(side="left")
+
+        self.start_server_status_monitor()
+
+        # Versionsanzeige nur im Anmeldefenster rechts unten.
+        tk.Label(
+            self.root,
+            text=f"Version {CHATTO_VERSION}",
+            font=("Arial", 9),
+            bg=self.theme["bg"],
+            fg="#888888"
+        ).place(relx=1.0, rely=1.0, x=-12, y=-10, anchor="se")
 
         self.username_entry.focus_set()
 
@@ -623,6 +976,8 @@ class ChattoApp:
 
             self.username = response["username"]
             self.connected = True
+            self.profile_image_data.clear()
+            self.avatar_image_cache.clear()
 
             self.session_id += 1
 
@@ -789,6 +1144,32 @@ class ChattoApp:
 
         bottom.pack(fill="x")
 
+        self.reply_preview_frame = tk.Frame(
+            bottom,
+            bg=self.theme["button"],
+            padx=8,
+            pady=5
+        )
+        self.reply_preview_label = tk.Label(
+            self.reply_preview_frame,
+            text="",
+            font=("Arial", 9),
+            bg=self.theme["button"],
+            fg=self.theme["fg"],
+            anchor="w"
+        )
+        self.reply_preview_label.pack(
+            side="left",
+            fill="x",
+            expand=True
+        )
+        tk.Button(
+            self.reply_preview_frame,
+            text="×",
+            width=2,
+            command=self.cancel_reply
+        ).pack(side="right", padx=(6, 0))
+
         self.typing_label = tk.Label(
             bottom,
             text="",
@@ -871,6 +1252,11 @@ class ChattoApp:
                 bg=self.theme["bg"]
             )
             row.pack(fill="x", pady=3)
+
+            avatar = self.create_avatar_widget(
+                row, user, 26, self.theme["bg"]
+            )
+            avatar.pack(side="left", padx=(0, 6))
 
             tk.Label(
                 row,
@@ -1019,7 +1405,14 @@ class ChattoApp:
 
     # ---------------- MESSAGE BUBBLES ----------------
 
-    def add_message(self, username, message, timestamp=None):
+    def add_message(
+        self,
+        username,
+        message,
+        timestamp=None,
+        server_message_id=None,
+        reply_to=None
+    ):
 
         if not self.chat_frame:
             return
@@ -1040,41 +1433,36 @@ class ChattoApp:
             self.chat_frame,
             bg=background
         )
+        row.pack(fill="x", padx=12, pady=4)
 
-        row.pack(
-            fill="x",
-            padx=12,
-            pady=4
-        )
-
-        # Schriftarten
         name_font = tkfont.Font(
             family="Arial",
             size=9,
             weight="bold"
         )
-
         message_font = tkfont.Font(
             family="Arial",
             size=11
         )
-
+        quote_font = tkfont.Font(
+            family="Arial",
+            size=8,
+            slant="italic"
+        )
         time_font = tkfont.Font(
             family="Arial",
             size=8
         )
 
-        # Hilfs-Canvas zur Textmessung
         bubble = tk.Canvas(
             row,
             width=450,
-            height=150,
+            height=180,
             bg=background,
             highlightthickness=0,
             bd=0
         )
 
-        # Texte zunächst zur Größenberechnung erstellen
         name_id = bubble.create_text(
             10, 6,
             text=username,
@@ -1082,15 +1470,48 @@ class ChattoApp:
             anchor="nw"
         )
 
-        message_id = bubble.create_text(
-            10, 25,
+        bubble.update_idletasks()
+        name_box = bubble.bbox(name_id)
+        name_height = name_box[3] - name_box[1]
+        name_width = name_box[2] - name_box[0]
+
+        content_top = 6 + name_height + 5
+        quote_id = None
+        quote_height = 0
+        quote_width = 0
+        quote_display = ""
+
+        if isinstance(reply_to, dict):
+            quoted_username = str(reply_to.get("username", "Unbekannt"))
+            quoted_text = str(reply_to.get("text", "")).replace("\n", " ")
+            if len(quoted_text) > 140:
+                quoted_text = quoted_text[:137] + "..."
+            quote_display = f"↪ {quoted_username}: {quoted_text}"
+
+            quote_id = bubble.create_text(
+                18,
+                content_top,
+                text=quote_display,
+                font=quote_font,
+                width=390,
+                justify="left",
+                anchor="nw"
+            )
+            bubble.update_idletasks()
+            quote_box = bubble.bbox(quote_id)
+            quote_height = quote_box[3] - quote_box[1]
+            quote_width = quote_box[2] - quote_box[0]
+            content_top += quote_height + 8
+
+        message_text_id = bubble.create_text(
+            10,
+            content_top,
             text=message,
             font=message_font,
             width=400,
             justify="left",
             anchor="nw"
         )
-
         time_id = bubble.create_text(
             0, 0,
             text=timestamp,
@@ -1099,107 +1520,97 @@ class ChattoApp:
         )
 
         bubble.update_idletasks()
-
-        name_box = bubble.bbox(name_id)
-        message_box = bubble.bbox(message_id)
+        message_box = bubble.bbox(message_text_id)
         time_box = bubble.bbox(time_id)
 
-        name_height = name_box[3] - name_box[1]
         message_height = message_box[3] - message_box[1]
-
-        name_width = name_box[2] - name_box[0]
         message_width = message_box[2] - message_box[0]
         time_width = time_box[2] - time_box[0]
         time_height = time_box[3] - time_box[1]
 
-        # Blasengröße
         bubble_width = max(
             145,
             min(
-                max(name_width, message_width, time_width) + 20,
+                max(name_width, message_width, time_width, quote_width) + 30,
                 430
             )
         )
+        bubble_height = content_top + message_height + time_height + 14
 
-        bubble_height = (
-            6
-            + name_height
-            + 5
-            + message_height
-            + time_height
-            + 14
-        )
+        bubble.configure(width=bubble_width, height=bubble_height)
 
-        bubble.configure(
-            width=bubble_width,
-            height=bubble_height
-        )
-
-        # Hilfstexte entfernen
+        # Hilfstexte aus der Messphase entfernen.
         bubble.delete(name_id)
-        bubble.delete(message_id)
+        bubble.delete(message_text_id)
         bubble.delete(time_id)
+        if quote_id is not None:
+            bubble.delete(quote_id)
 
-        # Abgerundete Hintergrundfläche – ursprüngliche Form
         radius = 13
-
-        # Mittlere Flächen
         bubble.create_rectangle(
-            radius,
-            0,
-            bubble_width - radius,
-            bubble_height,
+            radius, 0,
+            bubble_width - radius, bubble_height,
+            fill=bubble_color,
+            outline=bubble_color
+        )
+        bubble.create_rectangle(
+            0, radius,
+            bubble_width, bubble_height - radius,
             fill=bubble_color,
             outline=bubble_color
         )
 
-        bubble.create_rectangle(
-            0,
-            radius,
-            bubble_width,
-            bubble_height - radius,
-            fill=bubble_color,
-            outline=bubble_color
-        )
-
-        # Vier runde Ecken
         corners = [
             (0, 0),
             (bubble_width - radius * 2, 0),
             (0, bubble_height - radius * 2),
-            (
-                bubble_width - radius * 2,
-                bubble_height - radius * 2
-            )
+            (bubble_width - radius * 2, bubble_height - radius * 2)
         ]
-
         for x, y in corners:
-
             bubble.create_oval(
-                x,
-                y,
-                x + radius * 2,
-                y + radius * 2,
+                x, y,
+                x + radius * 2, y + radius * 2,
                 fill=bubble_color,
                 outline=bubble_color
             )
 
-        # Benutzername
         bubble.create_text(
-            10,
-            6,
+            10, 6,
             text=username,
             font=name_font,
             fill="#25a55f" if not own_message else self.theme["fg"],
             anchor="nw"
         )
 
-        # Nachricht
-        message_y = 6 + name_height + 5
+        if quote_display:
+            quote_top = 6 + name_height + 5
+            quote_bottom = quote_top + quote_height + 2
+            bubble.create_rectangle(
+                10, quote_top,
+                bubble_width - 10, quote_bottom,
+                fill=self.theme["bg"],
+                outline=self.theme["bg"]
+            )
+            bubble.create_rectangle(
+                10, quote_top,
+                13, quote_bottom,
+                fill="#25a55f",
+                outline="#25a55f"
+            )
+            bubble.create_text(
+                18,
+                quote_top,
+                text=quote_display,
+                font=quote_font,
+                fill="#777777" if not self.dark_mode else "#b8b8b8",
+                width=390,
+                justify="left",
+                anchor="nw"
+            )
 
         bubble.create_text(
             10,
-            message_y,
+            content_top,
             text=message,
             font=message_font,
             fill=self.theme["fg"],
@@ -1208,7 +1619,6 @@ class ChattoApp:
             anchor="nw"
         )
 
-        # Uhrzeit rechts unten
         bubble.create_text(
             bubble_width - 10,
             bubble_height - 5,
@@ -1218,12 +1628,144 @@ class ChattoApp:
             anchor="se"
         )
 
-        bubble.pack(
-            side="right" if own_message else "left",
-            padx=5
+        avatar = self.create_avatar_widget(
+            row, username, 34, background
         )
+        if own_message:
+            avatar.pack(side="right", padx=(0, 5))
+            bubble.pack(side="right", padx=(5, 3))
+        else:
+            avatar.pack(side="left", padx=(5, 0))
+            bubble.pack(side="left", padx=(5, 3))
+        row._chatto_avatar_widget = avatar
+
+        if server_message_id:
+            self.message_widgets[server_message_id] = row
+            self.message_data[server_message_id] = {
+                "username": username,
+                "text": message,
+                "time": timestamp,
+                "reply_to": reply_to
+            }
+
+            # Rechtsklick öffnet das Menü für Antworten und (eigene) Löschung.
+            row.bind(
+                "<Button-3>",
+                lambda event, mid=server_message_id:
+                self.show_message_menu(event, mid)
+            )
+            bubble.bind(
+                "<Button-3>",
+                lambda event, mid=server_message_id:
+                self.show_message_menu(event, mid)
+            )
 
         self.update_scroll()
+
+    def show_message_menu(self, event, message_id):
+        """Kontextmenü mit Antworten und – bei eigenen Nachrichten – Löschen."""
+        info = self.message_data.get(message_id)
+        if not info:
+            return
+
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(
+            label="Antworten",
+            command=lambda mid=message_id: self.start_reply(mid)
+        )
+
+        if info.get("username") == self.username:
+            menu.add_separator()
+            menu.add_command(
+                label="Nachricht löschen",
+                command=lambda mid=message_id: self.delete_own_message(mid)
+            )
+
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def start_reply(self, message_id):
+        info = self.message_data.get(message_id)
+        if not info:
+            return
+
+        self.reply_to = {
+            "message_id": message_id,
+            "username": info.get("username", "Unbekannt"),
+            "text": info.get("text", "")
+        }
+
+        preview = str(self.reply_to["text"]).replace("\n", " ")
+        if len(preview) > 100:
+            preview = preview[:97] + "..."
+
+        if self.reply_preview_label and self.reply_preview_frame:
+            self.reply_preview_label.config(
+                text=f"Antwort an {self.reply_to['username']}: {preview}"
+            )
+            self.reply_preview_frame.pack(
+                fill="x",
+                pady=(0, 6)
+            )
+
+        if hasattr(self, "message_entry"):
+            self.message_entry.focus_set()
+
+    def cancel_reply(self):
+        self.reply_to = None
+        if self.reply_preview_frame:
+            self.reply_preview_frame.pack_forget()
+
+    def show_message_reply_error(self, message):
+        messagebox.showerror(
+            "Antwort nicht gesendet",
+            message,
+            parent=self.root
+        )
+
+    def delete_own_message(self, message_id):
+        """Löschanfrage an den Server senden; der Server prüft den Besitzer."""
+        if not messagebox.askyesno(
+            "Nachricht löschen",
+            "Möchtest du diese eigene Nachricht wirklich für alle löschen?",
+            parent=self.root
+        ):
+            return
+
+        if not self.send_packet({
+            "type": "delete_message",
+            "message_id": message_id
+        }):
+            messagebox.showerror(
+                "Nachricht löschen",
+                "Die Löschanfrage konnte nicht an den Server gesendet werden.",
+                parent=self.root
+            )
+
+    def remove_message(self, message_id):
+        """Eine vom Server bestätigte Löschung im Chatfenster anzeigen."""
+        row = self.message_widgets.pop(message_id, None)
+        self.message_data.pop(message_id, None)
+
+        if self.reply_to and self.reply_to.get("message_id") == message_id:
+            self.cancel_reply()
+
+        if row is not None:
+            try:
+                if row.winfo_exists():
+                    row.destroy()
+            except tk.TclError:
+                pass
+            self.update_scroll()
+
+    def show_message_delete_error(self, message):
+        messagebox.showerror(
+            "Nachricht konnte nicht gelöscht werden",
+            message,
+            parent=self.root
+        )
 
     # ---------------- SYSTEM MESSAGES ----------------
 
@@ -1289,7 +1831,8 @@ class ChattoApp:
 
             while self.connected and current_session == self.session_id:
 
-                line = file.readline(10000)
+                # Profilbild-Pakete können deutlich größer als Chatnachrichten sein.
+                line = file.readline(400000)
 
                 if not line:
                     break
@@ -1316,11 +1859,13 @@ class ChattoApp:
                         "time",
                         datetime.now().strftime("%H:%M")
                     )
+                    message_id = data.get("message_id")
+                    reply_to = data.get("reply_to")
 
                     self.root.after(
                         0,
-                        lambda u=username, m=message, t=timestamp:
-                        self.add_message(u, m, t)
+                        lambda u=username, m=message, t=timestamp, mid=message_id, rt=reply_to:
+                        self.add_message(u, m, t, mid, rt)
                     )
 
                     if username != self.username:
@@ -1330,6 +1875,53 @@ class ChattoApp:
                             lambda u=username, m=message:
                             self.show_notification(u, m)
                         )
+
+                elif message_type == "message_deleted":
+                    message_id = data.get("message_id")
+                    if message_id:
+                        self.root.after(
+                            0,
+                            lambda mid=message_id: self.remove_message(mid)
+                        )
+
+                elif message_type == "message_delete_error":
+                    error_message = data.get(
+                        "message",
+                        "Diese Nachricht konnte nicht gelöscht werden."
+                    )
+                    self.root.after(
+                        0,
+                        lambda msg=error_message: self.show_message_delete_error(msg)
+                    )
+
+                elif message_type == "message_reply_error":
+                    error_message = data.get(
+                        "message",
+                        "Auf diese Nachricht kann nicht mehr geantwortet werden."
+                    )
+                    self.root.after(
+                        0,
+                        lambda msg=error_message: self.show_message_reply_error(msg)
+                    )
+
+                elif message_type == "profile_update":
+                    profile_username = data.get("username", "")
+                    image_data = data.get("image_data", "")
+                    if profile_username:
+                        self.root.after(
+                            0,
+                            lambda u=profile_username, image=image_data:
+                            self.apply_profile_update(u, image)
+                        )
+
+                elif message_type == "profile_error":
+                    error_message = data.get("message", "Profilbild konnte nicht gespeichert werden.")
+                    self.root.after(
+                        0,
+                        lambda msg=error_message: messagebox.showerror(
+                            "Profilbild", msg, parent=self.root
+                        )
+                    )
 
                 elif message_type == "user_list":
                     users = data.get("users", [])
@@ -1447,6 +2039,9 @@ class ChattoApp:
                 "text": message
             }
 
+            if self.reply_to:
+                payload["reply_to_message_id"] = self.reply_to["message_id"]
+
             self.stop_typing()
 
             if not self.send_packet(payload):
@@ -1456,11 +2051,10 @@ class ChattoApp:
                 0,
                 tk.END
             )
+            self.cancel_reply()
 
-            self.add_message(
-                self.username,
-                message
-            )
+            # Die Nachricht wird vom Server an alle Clients inklusive
+            # des Absenders zurückgesendet und dort mit ihrer ID angezeigt.
 
         except OSError as error:
 
@@ -1474,77 +2068,84 @@ class ChattoApp:
     def open_settings(self):
 
         window = tk.Toplevel(self.root)
-
         window.title("Chatto – Einstellungen")
-        window.geometry("400x350")
+        window.geometry("430x560")
         window.resizable(False, False)
-
-        window.configure(
-            bg=self.theme["bg"]
+        window.configure(bg=self.theme["bg"])
+        window.transient(self.root)
+        window.protocol(
+            "WM_DELETE_WINDOW",
+            lambda: (setattr(self, "profile_preview_parent", None),
+                     setattr(self, "profile_preview_widget", None), window.destroy())
         )
 
         tk.Label(
-            window,
-            text="Einstellungen",
-            font=("Arial", 20, "bold"),
-            bg=self.theme["bg"],
-            fg=self.theme["fg"]
-        ).pack(pady=20)
+            window, text="Einstellungen", font=("Arial", 20, "bold"),
+            bg=self.theme["bg"], fg=self.theme["fg"]
+        ).pack(pady=(16, 8))
 
-        dark_var = tk.BooleanVar(
-            value=self.settings["dark_mode"]
+        # Profilbild-Bereich
+        profile_frame = tk.LabelFrame(
+            window, text="Profilbild", padx=12, pady=8,
+            bg=self.theme["bg"], fg=self.theme["fg"]
         )
+        profile_frame.pack(fill="x", padx=22, pady=(4, 10))
 
+        self.profile_preview_parent = tk.Frame(
+            profile_frame, bg=self.theme["bg"]
+        )
+        self.profile_preview_parent.pack()
+        self.update_profile_preview()
+
+        profile_buttons = tk.Frame(profile_frame, bg=self.theme["bg"])
+        profile_buttons.pack(pady=(3, 0))
+
+        upload_state = tk.NORMAL if self.connected and self.username else tk.DISABLED
+        tk.Button(
+            profile_buttons, text="Bild hochladen", width=16,
+            state=upload_state,
+            command=lambda: self.upload_profile_picture(window)
+        ).pack(side="left", padx=4)
+        tk.Button(
+            profile_buttons, text="Bild entfernen", width=16,
+            state=upload_state,
+            command=lambda: self.remove_profile_picture(window)
+        ).pack(side="left", padx=4)
+
+        if not self.connected or not self.username:
+            tk.Label(
+                profile_frame,
+                text="Melde dich an, um ein Profilbild festzulegen.",
+                font=("Arial", 8), bg=self.theme["bg"], fg="#888888"
+            ).pack(pady=(5, 0))
+
+        dark_var = tk.BooleanVar(value=self.settings["dark_mode"])
         tk.Checkbutton(
-            window,
-            text="Dark Mode aktivieren",
-            variable=dark_var,
-            bg=self.theme["bg"],
-            fg=self.theme["fg"],
+            window, text="Dark Mode aktivieren", variable=dark_var,
+            bg=self.theme["bg"], fg=self.theme["fg"],
             selectcolor=self.theme["entry"],
             activebackground=self.theme["bg"],
             activeforeground=self.theme["fg"]
-        ).pack(
-            anchor="w",
-            padx=35,
-            pady=10
-        )
+        ).pack(anchor="w", padx=35, pady=(8, 10))
 
         tk.Label(
-            window,
-            text="Chat-Hintergrund",
-            font=("Arial", 12, "bold"),
-            bg=self.theme["bg"],
-            fg=self.theme["fg"]
-        ).pack(
-            anchor="w",
-            padx=35,
-            pady=(15, 5)
-        )
+            window, text="Chat-Hintergrund", font=("Arial", 12, "bold"),
+            bg=self.theme["bg"], fg=self.theme["fg"]
+        ).pack(anchor="w", padx=35, pady=(5, 5))
 
-        background_var = tk.StringVar(
-            value=self.settings["chat_background"]
-        )
-
+        background_var = tk.StringVar(value=self.settings["chat_background"])
         tk.OptionMenu(
-            window,
-            background_var,
-            *BACKGROUNDS.keys()
-        ).pack(
-            anchor="w",
-            padx=35
-        )
+            window, background_var, *BACKGROUNDS.keys()
+        ).pack(anchor="w", padx=35)
 
         def save():
-
             self.settings["dark_mode"] = dark_var.get()
-
             self.settings["chat_background"] = background_var.get()
-
             self.save_settings()
-
             self.apply_theme()
 
+            self.profile_preview_parent = None
+            self.profile_preview_widget = None
             window.destroy()
 
             if self.username:
@@ -1553,11 +2154,8 @@ class ChattoApp:
                 self.show_login_screen()
 
         tk.Button(
-            window,
-            text="Speichern",
-            width=20,
-            command=save
-        ).pack(pady=30)
+            window, text="Speichern", width=20, command=save
+        ).pack(pady=18)
 
     # ---------------- LOGOUT ----------------
 
